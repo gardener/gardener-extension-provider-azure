@@ -8,14 +8,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	extensionsconfigv1alpha1 "github.com/gardener/gardener/extensions/pkg/apis/config/v1alpha1"
 	extensionscontroller "github.com/gardener/gardener/extensions/pkg/controller"
 	"github.com/gardener/gardener/extensions/pkg/controller/controlplane"
+	"github.com/gardener/gardener/extensions/pkg/controller/controlplane/genericactuator"
 	"github.com/gardener/gardener/extensions/pkg/util"
 	v1beta1helper "github.com/gardener/gardener/pkg/api/core/v1beta1/helper"
 	extensionsv1alpha1 "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
 	"github.com/gardener/gardener/pkg/controllerutils"
+	reconcilerutils "github.com/gardener/gardener/pkg/controllerutils/reconciler"
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -74,7 +77,8 @@ func (a *actuator) Reconcile(
 		return ok, err
 	}
 
-	return ok, a.cleanupRemedyController(ctx, log, cp.Namespace, cluster)
+	_, err = a.cleanupRemedyController(ctx, log, cp.Namespace, cluster)
+	return ok, err
 }
 
 // Delete reconciles the given controlplane and cluster, deleting the additional
@@ -90,7 +94,7 @@ func (a *actuator) Delete(
 		return a.ForceDelete(ctx, log, cp, cluster)
 	}
 	// Cleanup must precede the composed deletion, which waits for shoot Services to disappear.
-	if err := a.cleanupRemedyController(ctx, log, cp.Namespace, cluster); err != nil {
+	if _, err := a.cleanupRemedyController(ctx, log, cp.Namespace, cluster); err != nil {
 		return err
 	}
 	return a.Actuator.Delete(ctx, log, cp, cluster)
@@ -123,8 +127,27 @@ func (a *actuator) Migrate(
 	cluster *extensionscontroller.Cluster,
 ) error {
 	// Clean up while source seed resources and shoot credentials are still available.
-	if err := a.cleanupRemedyController(ctx, log, cp.Namespace, cluster); err != nil {
+	shootClient, err := a.cleanupRemedyController(ctx, log, cp.Namespace, cluster)
+	if err != nil {
 		return err
+	}
+	// Withdraw RBAC from the authoritative shoot manifest before migration preserves its objects.
+	// Finish the cleanup while source credentials are still available, so failures remain retryable.
+	// Hibernated shoots defer shoot-side cleanup until they wake up, including after restore.
+	if shootClient != nil {
+		mr, changed, err := a.withdrawRemedyObjects(ctx, cp.Namespace, genericactuator.ControlPlaneShootChartResourceName, func(obj client.Object) bool {
+			gvk := obj.GetObjectKind().GroupVersionKind()
+			return gvk.Group == rbacv1.GroupName && (gvk.Kind == "ClusterRole" || gvk.Kind == "ClusterRoleBinding") && obj.GetName() == remedyShootRBACName
+		})
+		if err != nil {
+			return err
+		}
+		if !remedyManagedResourceApplied(mr, changed) {
+			return &reconcilerutils.RequeueAfterError{RequeueAfter: 5 * time.Second}
+		}
+		if err := deleteRemedyShootRBAC(ctx, shootClient); err != nil {
+			return err
+		}
 	}
 	return a.Actuator.Migrate(ctx, log, cp, cluster)
 }
@@ -140,7 +163,8 @@ func (a *actuator) Restore(
 	if err != nil {
 		return requeue, err
 	}
-	return requeue, a.cleanupRemedyController(ctx, log, cp.Namespace, cluster)
+	_, err = a.cleanupRemedyController(ctx, log, cp.Namespace, cluster)
+	return requeue, err
 }
 
 func (a *actuator) forceDeleteSeedRemedyControllerResources(ctx context.Context, log logr.Logger, namespace string) error {
@@ -193,28 +217,32 @@ func ignoreMissingRemedyAPI(err error) error {
 	return err
 }
 
-func (a *actuator) forceDeleteShootRemedyControllerResources(ctx context.Context, log logr.Logger, namespace string, cluster *extensionscontroller.Cluster) error {
+func (a *actuator) forceDeleteShootRemedyControllerResources(ctx context.Context, log logr.Logger, namespace string, cluster *extensionscontroller.Cluster) (client.Client, error) {
 	// Nothing to do if the cluster is hibernated. Finalizers are cleaned up after it wakes up.
 	if extensionscontroller.IsHibernated(cluster) {
-		return nil
+		return nil, nil
 	}
 
 	_, shootClient, err := util.NewClientForShoot(ctx, a.client, namespace, client.Options{}, extensionsconfigv1alpha1.RESTOptions{})
 	if err != nil {
 		log.Info("Could not create shoot client to check for existing remedy controller resources", "error", err.Error())
-		return err
+		return nil, err
 	}
 
 	// The seed CRDs may already have been removed by the extension chart upgrade.
 	// Shoot finalizers must be cleaned up independently of the existence of seed resources.
 	if err := a.forceDeleteRemedyServiceFinalizer(ctx, log, shootClient); err != nil {
-		return fmt.Errorf("could not remove remedy controller finalizers from services: %w", err)
+		return shootClient, fmt.Errorf("could not remove remedy controller finalizers from services: %w", err)
 	}
 
 	if err := a.forceDeleteRemedyNodeFinalizer(ctx, log, shootClient); err != nil {
-		return fmt.Errorf("could not remove remedy controller finalizers from nodes: %w", err)
+		return shootClient, fmt.Errorf("could not remove remedy controller finalizers from nodes: %w", err)
 	}
 
+	return shootClient, deleteRemedyShootRBAC(ctx, shootClient)
+}
+
+func deleteRemedyShootRBAC(ctx context.Context, shootClient client.Client) error {
 	// Migration keeps shoot objects. Remove legacy RBAC explicitly so restore cannot orphan it.
 	return errors.Join(
 		client.IgnoreNotFound(shootClient.Delete(ctx, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: remedyShootRBACName}})),
@@ -222,15 +250,14 @@ func (a *actuator) forceDeleteShootRemedyControllerResources(ctx context.Context
 	)
 }
 
-func (a *actuator) cleanupRemedyController(ctx context.Context, log logr.Logger, namespace string, cluster *extensionscontroller.Cluster) error {
+func (a *actuator) cleanupRemedyController(ctx context.Context, log logr.Logger, namespace string, cluster *extensionscontroller.Cluster) (client.Client, error) {
 	if err := a.ensureRemedyControllerStopped(ctx, namespace); err != nil {
-		return err
+		return nil, err
 	}
 	// Seed cleanup must also progress for hibernated shoots and when shoot access fails.
-	return errors.Join(
-		a.forceDeleteSeedRemedyControllerResources(ctx, log, namespace),
-		a.forceDeleteShootRemedyControllerResources(ctx, log, namespace, cluster),
-	)
+	seedErr := a.forceDeleteSeedRemedyControllerResources(ctx, log, namespace)
+	shootClient, shootErr := a.forceDeleteShootRemedyControllerResources(ctx, log, namespace, cluster)
+	return shootClient, errors.Join(seedErr, shootErr)
 }
 
 func (a *actuator) forceDeleteRemedyNodeFinalizer(ctx context.Context, log logr.Logger, shootClient client.Client) error {

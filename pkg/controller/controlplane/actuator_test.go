@@ -28,6 +28,7 @@ import (
 	"go.uber.org/mock/gomock"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -93,10 +94,11 @@ var _ = Describe("Actuator", func() {
 		scheme = runtime.NewScheme()
 		Expect(appsv1.AddToScheme(scheme)).To(Succeed())
 		Expect(corev1.AddToScheme(scheme)).To(Succeed())
+		Expect(rbacv1.AddToScheme(scheme)).To(Succeed())
 		Expect(extensionsv1alpha1.AddToScheme(scheme)).To(Succeed())
 		Expect(resourcesv1alpha1.AddToScheme(scheme)).To(Succeed())
 
-		c = fakeclient.NewClientBuilder().WithScheme(scheme).Build()
+		c = fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&resourcesv1alpha1.ManagedResource{}).Build()
 		mgr = testutils.FakeManager{Client: c, APIReader: c}
 
 		a = mockcontrolplane.NewMockActuator(ctrl)
@@ -412,6 +414,10 @@ var _ = Describe("Actuator", func() {
 			cluster.Shoot.Status.IsHibernated = false
 			patches := make(chan string, 2)
 			var serviceFinalizersRemoved atomic.Bool
+			var roleExists, roleBindingExists atomic.Bool
+			var failRoleDeletion atomic.Bool
+			roleExists.Store(true)
+			roleBindingExists.Store(true)
 			service := &corev1.Service{
 				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
 				ObjectMeta: metav1.ObjectMeta{Name: "lb", Namespace: "default", ResourceVersion: "1", Finalizers: []string{serviceFinalizerName, "example.com/other"}},
@@ -434,6 +440,16 @@ var _ = Describe("Actuator", func() {
 					response = &metav1.APIResourceList{GroupVersion: "rbac.authorization.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "clusterroles", Kind: "ClusterRole"}, {Name: "clusterrolebindings", Kind: "ClusterRoleBinding"}}}
 				case "/apis/rbac.authorization.k8s.io/v1/clusterroles/" + remedyShootRBACName, "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/" + remedyShootRBACName:
 					Expect(r.Method).To(Equal(http.MethodDelete))
+					if r.URL.Path == "/apis/rbac.authorization.k8s.io/v1/clusterroles/"+remedyShootRBACName {
+						if failRoleDeletion.Swap(false) {
+							w.WriteHeader(http.StatusInternalServerError)
+							Expect(json.NewEncoder(w).Encode(&metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Failure", Reason: metav1.StatusReasonInternalError, Code: http.StatusInternalServerError, Message: "temporary RBAC deletion failure"})).To(Succeed())
+							return
+						}
+						roleExists.Store(false)
+					} else {
+						roleBindingExists.Store(false)
+					}
 					response = &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}
 				case "/api/v1":
 					response = &metav1.APIResourceList{GroupVersion: "v1", APIResources: []metav1.APIResource{
@@ -458,6 +474,9 @@ var _ = Describe("Actuator", func() {
 					Expect(patch["metadata"]).To(HaveKeyWithValue("finalizers", []interface{}{"example.com/other"}))
 					if r.URL.Path == "/api/v1/namespaces/default/services/lb" {
 						serviceFinalizersRemoved.Store(true)
+						service.Finalizers = []string{"example.com/other"}
+					} else {
+						node.Finalizers = []string{"example.com/other"}
 					}
 					patches <- r.URL.Path
 				}
@@ -514,7 +533,35 @@ var _ = Describe("Actuator", func() {
 				Expect(act.Delete(deleteCtx, logger, cp, cluster)).To(Succeed())
 				Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(mr), mr))).To(BeTrue())
 			case "Migrate":
-				a.EXPECT().Migrate(ctx, logger, cp, cluster).Return(nil)
+				mrName := genericactuator.ControlPlaneShootChartResourceName
+				manifest := fmt.Sprintf("apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: %s\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: %s\n", remedyShootRBACName, remedyShootRBACName)
+				Expect(managedresources.CreateForShoot(ctx, c, namespace, mrName, "provider-azure", false, map[string][]byte{"rbac.yaml": []byte(manifest)})).To(Succeed())
+				a.EXPECT().Migrate(ctx, logger, cp, cluster).DoAndReturn(func(ctx context.Context, _ logr.Logger, cp *extensionsv1alpha1.ControlPlane, _ *extensionscontroller.Cluster) error {
+					Expect(roleExists.Load()).To(BeFalse())
+					Expect(roleBindingExists.Load()).To(BeFalse())
+					// The authoritative manifest can no longer recreate RBAC when KeepObjects is set.
+					objects, err := managedresources.GetObjects(ctx, c, cp.Namespace, mrName)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(objects).To(BeEmpty())
+					Expect(managedresources.SetKeepObjects(ctx, c, cp.Namespace, mrName, true)).To(Succeed())
+					Expect(managedresources.Delete(ctx, c, cp.Namespace, mrName, false)).To(Succeed())
+					Expect(managedresources.WaitUntilDeleted(ctx, c, cp.Namespace, mrName)).To(Succeed())
+					// Cleanup is complete before source credentials disappear.
+					return c.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "gardener", Namespace: cp.Namespace}})
+				})
+				Expect(act.Migrate(ctx, logger, cp, cluster)).To(BeAssignableToTypeOf(&reconcilerutils.RequeueAfterError{}))
+				// An in-flight reconciliation of the old manifest can still recreate RBAC until
+				// resource-manager acknowledges withdrawal. A cleanup error must not start teardown.
+				roleExists.Store(true)
+				roleBindingExists.Store(true)
+				failRoleDeletion.Store(true)
+				Expect(act.Migrate(ctx, logger, cp, cluster)).To(MatchError(ContainSubstring("temporary RBAC deletion failure")))
+				Expect(c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "gardener"}, &corev1.Secret{})).To(Succeed())
+				mr := &resourcesv1alpha1.ManagedResource{}
+				Expect(c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: mrName}, mr)).To(Succeed())
+				mr.Status.ObservedGeneration = mr.Generation
+				mr.Status.Conditions = []gardencorev1beta1.Condition{{Type: resourcesv1alpha1.ResourcesApplied, Status: gardencorev1beta1.ConditionTrue}}
+				Expect(c.Status().Update(ctx, mr)).To(Succeed())
 				Expect(act.Migrate(ctx, logger, cp, cluster)).To(Succeed())
 			case "Restore":
 				a.EXPECT().Restore(ctx, logger, cp, cluster).Return(true, nil)
@@ -523,6 +570,8 @@ var _ = Describe("Actuator", func() {
 				Expect(requeue).To(BeTrue())
 			}
 			Expect(patches).To(HaveLen(2))
+			Expect(roleExists.Load()).To(BeFalse())
+			Expect(roleBindingExists.Load()).To(BeFalse())
 			Expect(patches).To(Receive(Equal("/api/v1/namespaces/default/services/lb")))
 			Expect(patches).To(Receive(Equal("/api/v1/nodes/node")))
 		},

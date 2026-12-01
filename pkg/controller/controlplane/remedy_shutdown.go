@@ -66,19 +66,30 @@ func (a *actuator) ensureRemedyControllerStopped(ctx context.Context, namespace 
 		return wait
 	}
 
-	if mr != nil && mr.DeletionTimestamp == nil {
-		applied := v1beta1helper.GetCondition(mr.Status.Conditions, resourcesv1alpha1.ResourcesApplied)
-		if changed || mr.Status.ObservedGeneration != mr.Generation || applied == nil || applied.Status != gardencorev1beta1.ConditionTrue {
-			return wait
-		}
+	if !remedyManagedResourceApplied(mr, changed) {
+		return wait
 	}
 	return nil
+}
+
+func remedyManagedResourceApplied(mr *resourcesv1alpha1.ManagedResource, changed bool) bool {
+	if mr == nil || mr.DeletionTimestamp != nil {
+		return true
+	}
+	applied := v1beta1helper.GetCondition(mr.Status.Conditions, resourcesv1alpha1.ResourcesApplied)
+	return !changed && mr.Status.ObservedGeneration == mr.Generation && applied != nil && applied.Status == gardencorev1beta1.ConditionTrue
 }
 
 // withdrawRemedyDeployment replaces only manifests containing the old Deployment, retaining all other
 // objects and ManagedResource settings. In particular, this does not require a full Reconcile (which
 // may no longer be possible during deletion), nor does it tear down CCM or CSI before shoot cleanup.
 func (a *actuator) withdrawRemedyDeployment(ctx context.Context, namespace string) (*resourcesv1alpha1.ManagedResource, bool, error) {
+	return a.withdrawRemedyObjects(ctx, namespace, genericactuator.ControlPlaneSeedChartResourceName, func(obj client.Object) bool {
+		return obj.GetObjectKind().GroupVersionKind().Group == appsv1.GroupName && obj.GetObjectKind().GroupVersionKind().Kind == "Deployment" && obj.GetName() == remedyDeploymentName && obj.GetNamespace() == namespace
+	})
+}
+
+func (a *actuator) withdrawRemedyObjects(ctx context.Context, namespace, name string, remove func(client.Object) bool) (*resourcesv1alpha1.ManagedResource, bool, error) {
 	var (
 		mr      *resourcesv1alpha1.ManagedResource
 		changed bool
@@ -86,7 +97,7 @@ func (a *actuator) withdrawRemedyDeployment(ctx context.Context, namespace strin
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		changed = false
 		mr = &resourcesv1alpha1.ManagedResource{}
-		if err := a.apiReader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: genericactuator.ControlPlaneSeedChartResourceName}, mr); err != nil {
+		if err := a.apiReader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, mr); err != nil {
 			mr = nil
 			return client.IgnoreNotFound(err)
 		}
@@ -102,14 +113,14 @@ func (a *actuator) withdrawRemedyDeployment(ctx context.Context, namespace strin
 			}
 			objects, err := managedresources.ExtractObjectsFromSecret(yamlserializer.NewDecodingSerializer(unstructured.UnstructuredJSONScheme), secret)
 			if err != nil {
-				return fmt.Errorf("could not decode seed control-plane manifest %s: %w", ref.Name, err)
+				return fmt.Errorf("could not decode control-plane manifest %s: %w", ref.Name, err)
 			}
 			var (
 				data    []byte
 				removed bool
 			)
 			for _, obj := range objects {
-				if obj.GetObjectKind().GroupVersionKind().Group == appsv1.GroupName && obj.GetObjectKind().GroupVersionKind().Kind == "Deployment" && obj.GetName() == remedyDeploymentName && obj.GetNamespace() == namespace {
+				if remove(obj) {
 					removed = true
 					continue
 				}
