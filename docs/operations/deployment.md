@@ -43,7 +43,7 @@ Do not rely on the v1.68.0 controller to unblock its own installation.
 
 If some shoots have not reconciled, operators must manually finish the retirement on their seeds before the upgrade:
 
-1. Stop and remove the corresponding Remedy Deployments and pods. Prefer triggering reconciliation with v1.67.x, which also removes the Deployment from its ManagedResource so it cannot be recreated.
+1. Stop and remove the corresponding Remedy Deployments and pods. Prefer triggering reconciliation with v1.67.x. For manual retirement, first remove the Remedy Deployment from the owning seed ManagedResource's desired manifests, then delete the Deployment and wait for its pods to disappear. Deleting or scaling the live Deployment alone is insufficient because Resource Manager can recreate it.
 2. Inspect all remaining Remedy CRs and their finalizers:
 
    ```sh
