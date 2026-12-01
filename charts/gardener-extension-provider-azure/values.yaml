@@ -84,7 +84,6 @@ config:
 #     backup:
 #       schedule: "0 */1 * * *"
   featureGates:
-#     DisableRemedyController: true
 #     EnableImmutableBuckets: false
 
 gardener:

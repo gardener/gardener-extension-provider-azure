@@ -51,7 +51,7 @@ func AddToManagerWithOptions(ctx context.Context, mgr manager.Manager, opts AddO
 		return err
 	}
 	return controlplane.Add(mgr, controlplane.AddArgs{
-		Actuator:          NewActuator(mgr, genericActuator, GracefulDeletionTimeout, GracefulDeletionWaitInterval),
+		Actuator:          NewActuator(mgr, genericActuator),
 		ControllerOptions: opts.Controller,
 		Predicates:        controlplane.DefaultPredicates(ctx, mgr, opts.IgnoreOperationAnnotation),
 		Type:              azure.Type,

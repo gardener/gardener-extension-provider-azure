@@ -8,17 +8,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	extensionsconfigv1alpha1 "github.com/gardener/gardener/extensions/pkg/apis/config/v1alpha1"
 	extensionscontroller "github.com/gardener/gardener/extensions/pkg/controller"
 	"github.com/gardener/gardener/extensions/pkg/controller/controlplane"
 	"github.com/gardener/gardener/extensions/pkg/util"
+	v1beta1helper "github.com/gardener/gardener/pkg/api/core/v1beta1/helper"
 	extensionsv1alpha1 "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
 	"github.com/gardener/gardener/pkg/controllerutils"
-	reconcilerutils "github.com/gardener/gardener/pkg/controllerutils/reconciler"
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -28,17 +28,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
-
-	"github.com/gardener/gardener-extension-provider-azure/pkg/features"
 )
 
 // TODO(kon-angelo): Remove this actuator wrapper and all remedy-controller migration code in v1.70.0.
 const (
-	// GracefulDeletionWaitInterval is the default interval for retry operations.
-	GracefulDeletionWaitInterval = 1 * time.Minute
-	// GracefulDeletionTimeout is the timeout that defines how long the actuator should wait for remedy controller resources to be deleted
-	// gracefully by the remedy controller itself
-	GracefulDeletionTimeout       = 10 * time.Minute
 	publicIpFinalizerString       = "azure.remedy.gardener.cloud/publicipaddress"
 	virtualMachineFinalizerString = "azure.remedy.gardener.cloud/virtualmachine"
 	serviceFinalizerName          = "azure.remedy.gardener.cloud/service"
@@ -47,29 +40,26 @@ const (
 	publicIPAddressKind           = "PublicIPAddress"
 	virtualMachineKind            = "VirtualMachine"
 	remedyShootAccessSecretName   = "shoot-access-remedy-controller-azure"
+	remedyShootRBACName           = "extensions.gardener.cloud:provider-azure:remedy-controller-azure"
 )
 
 // NewActuator creates a new Actuator that acts upon and updates the status of ControlPlane resources.
 func NewActuator(
 	mgr manager.Manager,
 	a controlplane.Actuator,
-	gracefulDeletionTimeout time.Duration,
-	gracefulDeletionWaitInterval time.Duration,
 ) controlplane.Actuator {
 	return &actuator{
-		Actuator:                     a,
-		client:                       mgr.GetClient(),
-		gracefulDeletionTimeout:      gracefulDeletionTimeout,
-		gracefulDeletionWaitInterval: gracefulDeletionWaitInterval,
+		Actuator:  a,
+		client:    mgr.GetClient(),
+		apiReader: mgr.GetAPIReader(),
 	}
 }
 
 // actuator is an Actuator that acts upon and updates the status of ControlPlane resources.
 type actuator struct {
 	controlplane.Actuator
-	client                       client.Client
-	gracefulDeletionTimeout      time.Duration
-	gracefulDeletionWaitInterval time.Duration
+	client    client.Client
+	apiReader client.Reader
 }
 
 func (a *actuator) Reconcile(
@@ -84,11 +74,7 @@ func (a *actuator) Reconcile(
 		return ok, err
 	}
 
-	// Nothing to do if the feature is disabled
-	if features.ExtensionFeatureGate.Enabled(features.DisableRemedyController) {
-		return ok, a.forceDeleteRemedyControllerResources(ctx, log, cp.GetNamespace(), cluster)
-	}
-	return ok, nil
+	return ok, a.cleanupRemedyController(ctx, log, cp.Namespace, cluster)
 }
 
 // Delete reconciles the given controlplane and cluster, deleting the additional
@@ -100,36 +86,14 @@ func (a *actuator) Delete(
 	cp *extensionsv1alpha1.ControlPlane,
 	cluster *extensionscontroller.Cluster,
 ) error {
-	if features.ExtensionFeatureGate.Enabled(features.DisableRemedyController) {
-		// The composed actuator waits for shoot ManagedResources to be deleted. Remove legacy
-		// finalizers first so Services in those ManagedResources cannot block that deletion.
-		if err := a.forceDeleteShootRemedyControllerResources(ctx, log, cp.Namespace, cluster); err != nil {
-			return err
-		}
-	} else {
-		list := newRemedyResourceList(publicIPAddressKind)
-		if err := a.client.List(ctx, list, client.InNamespace(cp.Namespace)); ignoreMissingRemedyAPI(err) != nil {
-			return err
-		}
-		if len(list.Items) != 0 {
-			if time.Since(cp.DeletionTimestamp.Time) <= a.gracefulDeletionTimeout {
-				log.Info("Some publicipaddresses still exist. Deletion will be retried ...")
-				return &reconcilerutils.RequeueAfterError{
-					RequeueAfter: a.gracefulDeletionWaitInterval,
-				}
-			} else {
-				log.Info("The timeout for waiting for publicipaddresses to be gracefully deleted has expired. They will be forcefully removed.")
-			}
-		}
+	if cluster != nil && v1beta1helper.ShootNeedsForceDeletion(cluster.Shoot) {
+		return a.ForceDelete(ctx, log, cp, cluster)
 	}
-
-	// Call Delete on the composed Actuator
-	if err := a.Actuator.Delete(ctx, log, cp, cluster); err != nil {
+	// Cleanup must precede the composed deletion, which waits for shoot Services to disappear.
+	if err := a.cleanupRemedyController(ctx, log, cp.Namespace, cluster); err != nil {
 		return err
 	}
-
-	// Delete all remaining remedy controller resources
-	return a.forceDeleteSeedRemedyControllerResources(ctx, log, cp.GetNamespace())
+	return a.Actuator.Delete(ctx, log, cp, cluster)
 }
 
 // ForceDelete forcefully deletes the controlplane.
@@ -139,12 +103,14 @@ func (a *actuator) ForceDelete(
 	cp *extensionsv1alpha1.ControlPlane,
 	cluster *extensionscontroller.Cluster,
 ) error {
-	// Call Delete on the composed Actuator
-	if err := a.Actuator.Delete(ctx, log, cp, cluster); err != nil {
+	// Force deletion must remain possible without shoot credentials or a reachable shoot API.
+	if err := a.ensureRemedyControllerStopped(ctx, cp.Namespace); err != nil {
 		return err
 	}
-	// Delete all remaining remedy controller resources
-	return a.forceDeleteSeedRemedyControllerResources(ctx, log, cp.GetNamespace())
+	if err := a.forceDeleteSeedRemedyControllerResources(ctx, log, cp.Namespace); err != nil {
+		return err
+	}
+	return a.Actuator.ForceDelete(ctx, log, cp, cluster)
 }
 
 // Migrate reconciles the given controlplane and cluster, migrating the additional
@@ -156,16 +122,11 @@ func (a *actuator) Migrate(
 	cp *extensionsv1alpha1.ControlPlane,
 	cluster *extensionscontroller.Cluster,
 ) error {
-	// Call Migrate on the composed Actuator so that the controlplane chart is deleted and therefore
-	// the remedy controller is also removed.
-	if err := a.Actuator.Migrate(ctx, log, cp, cluster); err != nil {
+	// Clean up while source seed resources and shoot credentials are still available.
+	if err := a.cleanupRemedyController(ctx, log, cp.Namespace, cluster); err != nil {
 		return err
 	}
-	if features.ExtensionFeatureGate.Enabled(features.DisableRemedyController) {
-		return a.forceDeleteRemedyControllerResources(ctx, log, cp.Namespace, cluster)
-	}
-	// Delete all remaining remedy controller resources
-	return a.forceDeleteSeedRemedyControllerResources(ctx, log, cp.GetNamespace())
+	return a.Actuator.Migrate(ctx, log, cp, cluster)
 }
 
 // Restore restores the controlplane and cleans up legacy remedy-controller resources and finalizers.
@@ -179,10 +140,7 @@ func (a *actuator) Restore(
 	if err != nil {
 		return requeue, err
 	}
-	if features.ExtensionFeatureGate.Enabled(features.DisableRemedyController) {
-		return requeue, a.forceDeleteRemedyControllerResources(ctx, log, cp.Namespace, cluster)
-	}
-	return requeue, nil
+	return requeue, a.cleanupRemedyController(ctx, log, cp.Namespace, cluster)
 }
 
 func (a *actuator) forceDeleteSeedRemedyControllerResources(ctx context.Context, log logr.Logger, namespace string) error {
@@ -257,15 +215,22 @@ func (a *actuator) forceDeleteShootRemedyControllerResources(ctx context.Context
 		return fmt.Errorf("could not remove remedy controller finalizers from nodes: %w", err)
 	}
 
-	return nil
+	// Migration keeps shoot objects. Remove legacy RBAC explicitly so restore cannot orphan it.
+	return errors.Join(
+		client.IgnoreNotFound(shootClient.Delete(ctx, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: remedyShootRBACName}})),
+		client.IgnoreNotFound(shootClient.Delete(ctx, &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: remedyShootRBACName}})),
+	)
 }
 
-func (a *actuator) forceDeleteRemedyControllerResources(ctx context.Context, log logr.Logger, namespace string, cluster *extensionscontroller.Cluster) error {
-	err := a.forceDeleteShootRemedyControllerResources(ctx, log, namespace, cluster)
-	if err != nil {
+func (a *actuator) cleanupRemedyController(ctx context.Context, log logr.Logger, namespace string, cluster *extensionscontroller.Cluster) error {
+	if err := a.ensureRemedyControllerStopped(ctx, namespace); err != nil {
 		return err
 	}
-	return a.forceDeleteSeedRemedyControllerResources(ctx, log, namespace)
+	// Seed cleanup must also progress for hibernated shoots and when shoot access fails.
+	return errors.Join(
+		a.forceDeleteSeedRemedyControllerResources(ctx, log, namespace),
+		a.forceDeleteShootRemedyControllerResources(ctx, log, namespace, cluster),
+	)
 }
 
 func (a *actuator) forceDeleteRemedyNodeFinalizer(ctx context.Context, log logr.Logger, shootClient client.Client) error {

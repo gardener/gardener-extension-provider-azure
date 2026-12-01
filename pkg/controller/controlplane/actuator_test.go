@@ -26,6 +26,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"go.uber.org/mock/gomock"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -55,9 +56,7 @@ var _ = Describe("Actuator", func() {
 		a      *mockcontrolplane.MockActuator
 		act    *actuator
 
-		gracefulDeletionTimeout      time.Duration
-		gracefulDeletionWaitInterval time.Duration
-		newControlPlane              = func() *extensionsv1alpha1.ControlPlane {
+		newControlPlane = func() *extensionsv1alpha1.ControlPlane {
 			return &extensionsv1alpha1.ControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Name: "control-plane", Namespace: namespace},
 				Spec:       extensionsv1alpha1.ControlPlaneSpec{},
@@ -92,17 +91,16 @@ var _ = Describe("Actuator", func() {
 		}
 
 		scheme = runtime.NewScheme()
+		Expect(appsv1.AddToScheme(scheme)).To(Succeed())
 		Expect(corev1.AddToScheme(scheme)).To(Succeed())
 		Expect(extensionsv1alpha1.AddToScheme(scheme)).To(Succeed())
 		Expect(resourcesv1alpha1.AddToScheme(scheme)).To(Succeed())
 
 		c = fakeclient.NewClientBuilder().WithScheme(scheme).Build()
-		mgr = testutils.FakeManager{Client: c}
+		mgr = testutils.FakeManager{Client: c, APIReader: c}
 
 		a = mockcontrolplane.NewMockActuator(ctrl)
-		gracefulDeletionTimeout = 10 * time.Second
-		gracefulDeletionWaitInterval = 1 * time.Second
-		act = NewActuator(mgr, a, gracefulDeletionTimeout, gracefulDeletionWaitInterval).(*actuator)
+		act = NewActuator(mgr, a).(*actuator)
 	})
 
 	Describe("#Delete", func() {
@@ -133,24 +131,10 @@ var _ = Describe("Actuator", func() {
 			Expect(vmList.Items).To(BeEmpty())
 		})
 
-		It("should return RequeueAfterError if there are publicipaddresses remaining and timeout is not yet reached", func() {
+		It("should clean up immediately even when the deprecated gate is false", func() {
 			featuregatetesting.SetFeatureGateDuringTest(GinkgoT(), features.ExtensionFeatureGate, features.DisableRemedyController, false)
 			cp := newControlPlane()
 			t := metav1.Now()
-			cp.DeletionTimestamp = &t
-
-			pubipWithFinalizers := newPubip()
-			pubipWithFinalizers.SetFinalizers([]string{publicIpFinalizerString})
-			Expect(c.Create(ctx, pubipWithFinalizers)).To(Succeed())
-
-			err := act.Delete(ctx, logger, cp, cluster)
-			Expect(err).To(MatchError(&reconcilerutils.RequeueAfterError{RequeueAfter: gracefulDeletionWaitInterval}))
-		})
-
-		It("should forcefully remove remedy controller resources after grace period timeout has been reached", func() {
-			featuregatetesting.SetFeatureGateDuringTest(GinkgoT(), features.ExtensionFeatureGate, features.DisableRemedyController, false)
-			cp := newControlPlane()
-			t := metav1.NewTime(time.Now().Add(-2 * gracefulDeletionTimeout))
 			cp.DeletionTimestamp = &t
 
 			pubipWithFinalizers := newPubip()
@@ -177,9 +161,91 @@ var _ = Describe("Actuator", func() {
 		})
 	})
 
+	Describe("shutdown before cleanup", func() {
+		DescribeTable("should wait for the Deployment and pods before any finalizer cleanup", func(operation string) {
+			cp := newControlPlane()
+			deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: remedyDeploymentName, Namespace: namespace}}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "remedy-pod", Namespace: namespace, Labels: map[string]string{"app": remedyDeploymentName}, Finalizers: []string{"test/hold-termination"}}}
+			pubip := newPubip()
+			pubip.SetFinalizers([]string{publicIpFinalizerString})
+			for _, obj := range []client.Object{deployment, pod, pubip} {
+				Expect(c.Create(ctx, obj)).To(Succeed())
+			}
+			var run func() error
+			switch operation {
+			case "Reconcile":
+				a.EXPECT().Reconcile(ctx, logger, cp, cluster).Return(false, nil).Times(3)
+				run = func() error { _, err := act.Reconcile(ctx, logger, cp, cluster); return err }
+			case "Restore":
+				a.EXPECT().Restore(ctx, logger, cp, cluster).Return(false, nil).Times(3)
+				run = func() error { _, err := act.Restore(ctx, logger, cp, cluster); return err }
+			case "Delete":
+				run = func() error { return act.Delete(ctx, logger, cp, cluster) }
+			case "ForceDelete":
+				cluster.Shoot.Spec.Hibernation = nil
+				cluster.Shoot.Status.IsHibernated = false
+				run = func() error { return act.ForceDelete(ctx, logger, cp, cluster) }
+			case "Migrate":
+				run = func() error { return act.Migrate(ctx, logger, cp, cluster) }
+			}
+
+			Expect(run()).To(BeAssignableToTypeOf(&reconcilerutils.RequeueAfterError{}))
+			Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(deployment), deployment))).To(BeTrue())
+			Expect(run()).To(BeAssignableToTypeOf(&reconcilerutils.RequeueAfterError{}))
+			Expect(c.Get(ctx, client.ObjectKeyFromObject(pubip), pubip)).To(Succeed())
+			Expect(pubip.GetFinalizers()).To(ConsistOf(publicIpFinalizerString))
+			Expect(c.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(Succeed())
+			Expect(pod.DeletionTimestamp).NotTo(BeNil())
+			pod.Finalizers = nil
+			Expect(c.Update(ctx, pod)).To(Succeed())
+
+			assertClean := func(context.Context, logr.Logger, *extensionsv1alpha1.ControlPlane, *extensionscontroller.Cluster) error {
+				Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pubip), pubip))).To(BeTrue())
+				return nil
+			}
+			switch operation {
+			case "Delete":
+				a.EXPECT().Delete(ctx, logger, cp, cluster).DoAndReturn(assertClean)
+			case "ForceDelete":
+				a.EXPECT().ForceDelete(ctx, logger, cp, cluster).DoAndReturn(assertClean)
+			case "Migrate":
+				a.EXPECT().Migrate(ctx, logger, cp, cluster).DoAndReturn(assertClean)
+			}
+			Expect(run()).To(Succeed())
+			Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pubip), pubip))).To(BeTrue())
+		},
+			Entry("Reconcile", "Reconcile"),
+			Entry("Restore", "Restore"),
+			Entry("Delete without prior reconciliation", "Delete"),
+			Entry("ForceDelete without shoot credentials", "ForceDelete"),
+			Entry("Migrate without prior reconciliation", "Migrate"),
+		)
+
+		It("should finish seed cleanup even if normal deletion cannot contact the shoot", func() {
+			cluster.Shoot.Spec.Hibernation = nil
+			cluster.Shoot.Status.IsHibernated = false
+			pubip := newPubip()
+			pubip.SetFinalizers([]string{publicIpFinalizerString})
+			Expect(c.Create(ctx, pubip)).To(Succeed())
+			Expect(act.Delete(ctx, logger, newControlPlane(), cluster)).To(MatchError(ContainSubstring("not found")))
+			Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pubip), pubip))).To(BeTrue())
+		})
+
+		It("should run seed cleanup before propagating a composed force-deletion error", func() {
+			cluster.Shoot.Spec.Hibernation = nil
+			cluster.Shoot.Status.IsHibernated = false
+			cp := newControlPlane()
+			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: remedyShootAccessSecretName, Namespace: namespace}}
+			Expect(c.Create(ctx, secret)).To(Succeed())
+			a.EXPECT().ForceDelete(ctx, logger, cp, cluster).Return(fmt.Errorf("force deletion failed"))
+			Expect(act.ForceDelete(ctx, logger, cp, cluster)).To(MatchError("force deletion failed"))
+			Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(secret), secret))).To(BeTrue())
+		})
+	})
+
 	Describe("#Restore", func() {
-		DescribeTable("should preserve the composed result without running cleanup", func(enabled bool, restoreErr error) {
-			featuregatetesting.SetFeatureGateDuringTest(GinkgoT(), features.ExtensionFeatureGate, features.DisableRemedyController, enabled)
+		It("should preserve a composed error without running cleanup", func() {
+			restoreErr := fmt.Errorf("restore failed")
 			pubip := newPubip()
 			pubip.SetFinalizers([]string{publicIpFinalizerString})
 			Expect(c.Create(ctx, pubip)).To(Succeed())
@@ -188,17 +254,10 @@ var _ = Describe("Actuator", func() {
 
 			requeue, err := act.Restore(ctx, logger, cp, cluster)
 			Expect(requeue).To(BeTrue())
-			if restoreErr != nil {
-				Expect(err).To(MatchError(restoreErr))
-			} else {
-				Expect(err).NotTo(HaveOccurred())
-			}
+			Expect(err).To(MatchError(restoreErr))
 			Expect(c.Get(ctx, client.ObjectKeyFromObject(pubip), pubip)).To(Succeed())
 			Expect(pubip.GetFinalizers()).To(ConsistOf(publicIpFinalizerString))
-		},
-			Entry("when the feature gate is disabled", false, nil),
-			Entry("when the composed restore fails", true, fmt.Errorf("restore failed")),
-		)
+		})
 
 		It("should return cleanup errors and preserve the composed requeue result", func() {
 			act.client = fakeclient.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
@@ -216,7 +275,8 @@ var _ = Describe("Actuator", func() {
 	})
 
 	Describe("legacy resource cleanup", func() {
-		DescribeTable("should clean up seed resources by default even while the shoot is hibernated", func(restore bool) {
+		DescribeTable("should clean up seed resources even while the shoot is hibernated", func(restore bool, enabled bool) {
+			featuregatetesting.SetFeatureGateDuringTest(GinkgoT(), features.ExtensionFeatureGate, features.DisableRemedyController, enabled)
 			pubip := newPubip()
 			pubip.SetFinalizers([]string{publicIpFinalizerString})
 			vm := newVirtualMachine()
@@ -241,8 +301,10 @@ var _ = Describe("Actuator", func() {
 				Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(obj), obj))).To(BeTrue())
 			}
 		},
-			Entry("during reconciliation", false),
-			Entry("during restore", true),
+			Entry("during reconciliation with the deprecated gate true", false, true),
+			Entry("during reconciliation with the deprecated gate false", false, false),
+			Entry("during restore with the deprecated gate true", true, true),
+			Entry("during restore with the deprecated gate false", true, false),
 		)
 
 		DescribeTable("should tolerate removed CRDs", func(apiErr error) {
@@ -367,7 +429,12 @@ var _ = Describe("Actuator", func() {
 				case "/api":
 					response = &metav1.APIVersions{Versions: []string{"v1"}}
 				case "/apis":
-					response = &metav1.APIGroupList{}
+					response = &metav1.APIGroupList{Groups: []metav1.APIGroup{{Name: "rbac.authorization.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}}}}
+				case "/apis/rbac.authorization.k8s.io/v1":
+					response = &metav1.APIResourceList{GroupVersion: "rbac.authorization.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "clusterroles", Kind: "ClusterRole"}, {Name: "clusterrolebindings", Kind: "ClusterRoleBinding"}}}
+				case "/apis/rbac.authorization.k8s.io/v1/clusterroles/" + remedyShootRBACName, "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/" + remedyShootRBACName:
+					Expect(r.Method).To(Equal(http.MethodDelete))
+					response = &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}
 				case "/api/v1":
 					response = &metav1.APIResourceList{GroupVersion: "v1", APIResources: []metav1.APIResource{
 						{Name: "services", Kind: "Service", Namespaced: true},
