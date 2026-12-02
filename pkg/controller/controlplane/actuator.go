@@ -16,10 +16,12 @@ import (
 	"github.com/gardener/gardener/extensions/pkg/controller/controlplane/genericactuator"
 	"github.com/gardener/gardener/extensions/pkg/util"
 	v1beta1helper "github.com/gardener/gardener/pkg/api/core/v1beta1/helper"
+	v1beta1constants "github.com/gardener/gardener/pkg/apis/core/v1beta1/constants"
 	extensionsv1alpha1 "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
 	"github.com/gardener/gardener/pkg/controllerutils"
 	reconcilerutils "github.com/gardener/gardener/pkg/controllerutils/reconciler"
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -28,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -71,13 +74,17 @@ func (a *actuator) Reconcile(
 	cp *extensionsv1alpha1.ControlPlane,
 	cluster *extensionscontroller.Cluster,
 ) (bool, error) {
+	// Track withdrawal before the generic actuator replaces the old immutable seed chart.
+	if _, _, err := a.withdrawRemedyDeployment(ctx, cp.Namespace, true); err != nil {
+		return false, err
+	}
 	// Call Reconcile on the composed Actuator
 	ok, err := a.Actuator.Reconcile(ctx, log, cp, cluster)
 	if err != nil {
 		return ok, err
 	}
 
-	_, err = a.cleanupRemedyController(ctx, log, cp.Namespace, cluster)
+	_, err = a.cleanupRemedyController(ctx, log, cp.Namespace, cluster, false)
 	return ok, err
 }
 
@@ -94,7 +101,7 @@ func (a *actuator) Delete(
 		return a.ForceDelete(ctx, log, cp, cluster)
 	}
 	// Cleanup must precede the composed deletion, which waits for shoot Services to disappear.
-	if _, err := a.cleanupRemedyController(ctx, log, cp.Namespace, cluster); err != nil {
+	if _, err := a.cleanupRemedyController(ctx, log, cp.Namespace, cluster, true); err != nil {
 		return err
 	}
 	return a.Actuator.Delete(ctx, log, cp, cluster)
@@ -127,7 +134,7 @@ func (a *actuator) Migrate(
 	cluster *extensionscontroller.Cluster,
 ) error {
 	// Clean up while source seed resources and shoot credentials are still available.
-	shootClient, err := a.cleanupRemedyController(ctx, log, cp.Namespace, cluster)
+	shootClient, err := a.cleanupRemedyController(ctx, log, cp.Namespace, cluster, false)
 	if err != nil {
 		return err
 	}
@@ -135,14 +142,14 @@ func (a *actuator) Migrate(
 	// Finish the cleanup while source credentials are still available, so failures remain retryable.
 	// Hibernated shoots defer shoot-side cleanup until they wake up, including after restore.
 	if shootClient != nil {
-		mr, changed, err := a.withdrawRemedyObjects(ctx, cp.Namespace, genericactuator.ControlPlaneShootChartResourceName, func(obj client.Object) bool {
+		mr, _, err := a.withdrawRemedyObjects(ctx, cp.Namespace, genericactuator.ControlPlaneShootChartResourceName, func(obj client.Object) bool {
 			gvk := obj.GetObjectKind().GroupVersionKind()
 			return gvk.Group == rbacv1.GroupName && (gvk.Kind == "ClusterRole" || gvk.Kind == "ClusterRoleBinding") && obj.GetName() == remedyShootRBACName
-		})
+		}, false)
 		if err != nil {
 			return err
 		}
-		if !remedyManagedResourceApplied(mr, changed) {
+		if !remedyManagedResourceWithdrawn(mr) {
 			return &reconcilerutils.RequeueAfterError{RequeueAfter: 5 * time.Second}
 		}
 		if err := deleteRemedyShootRBAC(ctx, shootClient); err != nil {
@@ -159,11 +166,14 @@ func (a *actuator) Restore(
 	cp *extensionsv1alpha1.ControlPlane,
 	cluster *extensionscontroller.Cluster,
 ) (bool, error) {
+	if _, _, err := a.withdrawRemedyDeployment(ctx, cp.Namespace, true); err != nil {
+		return false, err
+	}
 	requeue, err := a.Actuator.Restore(ctx, log, cp, cluster)
 	if err != nil {
 		return requeue, err
 	}
-	_, err = a.cleanupRemedyController(ctx, log, cp.Namespace, cluster)
+	_, err = a.cleanupRemedyController(ctx, log, cp.Namespace, cluster, false)
 	return requeue, err
 }
 
@@ -217,10 +227,35 @@ func ignoreMissingRemedyAPI(err error) error {
 	return err
 }
 
-func (a *actuator) forceDeleteShootRemedyControllerResources(ctx context.Context, log logr.Logger, namespace string, cluster *extensionscontroller.Cluster) (client.Client, error) {
-	// Nothing to do if the cluster is hibernated. Finalizers are cleaned up after it wakes up.
-	if extensionscontroller.IsHibernated(cluster) {
-		return nil, nil
+// During deletion, gardenlet can wake kube-apiserver without clearing the hibernation flags.
+func (a *actuator) shootRemedyCleanupNeeded(ctx context.Context, namespace string, cluster *extensionscontroller.Cluster, deleting bool) (bool, error) {
+	if !deleting {
+		return !extensionscontroller.IsHibernated(cluster), nil
+	}
+
+	apiServer := &appsv1.Deployment{}
+	if err := a.apiReader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: v1beta1constants.DeploymentNameKubeAPIServer}, apiServer); err != nil {
+		if apierrors.IsNotFound(err) {
+			// Match gardenlet's deletion preflight: the API server was never deployed, or it
+			// was already removed after shoot-side cleanup in a previous deletion attempt.
+			return false, nil
+		}
+		return false, err
+	}
+	if apiServer.DeletionTimestamp != nil {
+		return false, nil
+	}
+	if ptr.Deref(apiServer.Spec.Replicas, 1) == 0 || apiServer.Status.AvailableReplicas == 0 {
+		// Do not open a shoot client while the API is down, or delegate to deletion that
+		// could wait on uncleared finalizers. Seed cleanup still progresses on this retry.
+		return false, &reconcilerutils.RequeueAfterError{RequeueAfter: 5 * time.Second}
+	}
+	return true, nil
+}
+
+func (a *actuator) forceDeleteShootRemedyControllerResources(ctx context.Context, log logr.Logger, namespace string, cluster *extensionscontroller.Cluster, deleting bool) (client.Client, error) {
+	if needed, err := a.shootRemedyCleanupNeeded(ctx, namespace, cluster, deleting); err != nil || !needed {
+		return nil, err
 	}
 
 	_, shootClient, err := util.NewClientForShoot(ctx, a.client, namespace, client.Options{}, extensionsconfigv1alpha1.RESTOptions{})
@@ -250,13 +285,17 @@ func deleteRemedyShootRBAC(ctx context.Context, shootClient client.Client) error
 	)
 }
 
-func (a *actuator) cleanupRemedyController(ctx context.Context, log logr.Logger, namespace string, cluster *extensionscontroller.Cluster) (client.Client, error) {
+func (a *actuator) cleanupRemedyController(ctx context.Context, log logr.Logger, namespace string, cluster *extensionscontroller.Cluster, deleting bool) (client.Client, error) {
 	if err := a.ensureRemedyControllerStopped(ctx, namespace); err != nil {
 		return nil, err
 	}
 	// Seed cleanup must also progress for hibernated shoots and when shoot access fails.
 	seedErr := a.forceDeleteSeedRemedyControllerResources(ctx, log, namespace)
-	shootClient, shootErr := a.forceDeleteShootRemedyControllerResources(ctx, log, namespace, cluster)
+	shootClient, shootErr := a.forceDeleteShootRemedyControllerResources(ctx, log, namespace, cluster, deleting)
+	if seedErr == nil {
+		// The generic reconciler recognizes RequeueAfterError by a direct type assertion.
+		return shootClient, shootErr
+	}
 	return shootClient, errors.Join(seedErr, shootErr)
 }
 

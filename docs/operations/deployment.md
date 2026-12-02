@@ -19,8 +19,10 @@ The extension no longer deploys the Remedy controller. Its charts, image, health
 Remove it from extension configurations before v1.70.0. Cleanup is the only operational mode.
 
 Before any Remedy CR or finalizer cleanup, the extension withdraws the legacy Deployment from the seed ManagedResource, deletes the Deployment, and waits for its pods to terminate.
+It records and acknowledges that specific withdrawal across retries; unrelated chart-apply failures do not block cleanup after Resource Manager has finished removing the obsolete objects. A ManagedResource already being deleted must disappear before cleanup can proceed, so an in-flight reconciliation cannot recreate the retired controller.
 It then removes legacy seed CRs, the shoot-access secret, shoot Service/Node finalizers, and legacy shoot RBAC.
 This also runs on deletion and migration, without requiring a preceding successful reconciliation.
+During normal deletion, shoot cleanup follows the seed's kube-apiserver Deployment state: an absent or terminating API server permits seed-only cleanup, while a scaled-down or unavailable API server causes a retry. Once the API server is available, cleanup runs even if the shoot's hibernation flags are still set.
 Force deletion stops the controller and cleans up seed resources without requiring shoot credentials or connectivity; shoot-side cleanup cannot be guaranteed for an unreachable shoot.
 Seed cleanup also runs for hibernated shoots. Their shoot-side cleanup resumes when they wake up.
 
