@@ -6,8 +6,11 @@ import (
 )
 
 const (
-	// DisableRemedyController controls whether the azure provider will disable the remedy-controller. Technically it will still be deployed, but scaled down to zero.
+	// DisableRemedyController is retained only for configuration compatibility. Cleanup is unconditional.
+	// Deprecated: Both values are ignored. Remove this setting from extension configurations.
 	// alpha: v1.29.0
+	// TODO(kon-angelo): Remove this feature gate and all remaining remedy-controller migration code in v1.70.0,
+	// three minor releases after v1.67.0, when the controller deployment was retired.
 	DisableRemedyController featuregate.Feature = "DisableRemedyController"
 	// EnableImmutableBuckets controls whether the controller would react to immutable bucket configuration. Extra permissions from Azure are necessary for this feature to work.
 	// alpha: v1.52.0
@@ -24,7 +27,7 @@ func init() {
 // RegisterExtensionFeatureGate registers features to the extension feature gate.
 func RegisterExtensionFeatureGate() {
 	runtime.Must(ExtensionFeatureGate.Add(map[featuregate.Feature]featuregate.FeatureSpec{
-		DisableRemedyController: {Default: false, PreRelease: featuregate.Alpha},
+		DisableRemedyController: {Default: true, PreRelease: featuregate.Deprecated},
 	}))
 	runtime.Must(ExtensionFeatureGate.Add(map[featuregate.Feature]featuregate.FeatureSpec{
 		EnableImmutableBuckets: {Default: false, PreRelease: featuregate.Alpha},

@@ -15,5 +15,4 @@ etcd:
 #healthCheckConfig:
 #  syncPeriod: 30s
 featureGates:
-  DisableRemedyController: true
   EnableImmutableBuckets: false
