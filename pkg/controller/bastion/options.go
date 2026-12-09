@@ -142,7 +142,7 @@ func NewOpts(bastion *extensionsv1alpha1.Bastion, cluster *controller.Cluster, i
 		"Type": ptr.To("gardenctl"),
 	}
 
-	machineSpec, err := extensionsbastion.GetMachineSpecFromCloudProfile(cluster.CloudProfile)
+	machineSpec, err := extensionsbastion.GetMachineSpecFromCloudProfile(cluster.CloudProfile, bastion.Spec.Machine)
 	if err != nil {
 		return Options{}, fmt.Errorf("failed to determine VM details for bastion host: %w", err)
 	}
