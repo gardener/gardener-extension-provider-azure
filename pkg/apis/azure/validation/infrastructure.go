@@ -548,7 +548,7 @@ func validateZonedPublicIPReference(publicIPReferences []apisazure.ZonedPublicIP
 }
 
 // ValidateInfrastructureConfigUpdate validates a InfrastructureConfig object.
-func ValidateInfrastructureConfigUpdate(oldConfig, newConfig *apisazure.InfrastructureConfig, shoot *core.Shoot, providerPath *field.Path) field.ErrorList {
+func ValidateInfrastructureConfigUpdate(oldConfig, newConfig *apisazure.InfrastructureConfig, oldShoot, shoot *core.Shoot, providerPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
 
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(newConfig.ResourceGroup, oldConfig.ResourceGroup, providerPath.Child("resourceGroup"))...)
@@ -557,7 +557,7 @@ func ValidateInfrastructureConfigUpdate(oldConfig, newConfig *apisazure.Infrastr
 		allErrs = append(allErrs, apivalidation.ValidateImmutableField(newConfig.Networks.Workers, oldConfig.Networks.Workers, providerPath.Child("networks").Child("workers"))...)
 	}
 
-	for _, worker := range shoot.Spec.Provider.Workers {
+	for _, worker := range oldShoot.Spec.Provider.Workers {
 		if gardencorehelper.IsUpdateStrategyInPlace(worker.UpdateStrategy) {
 			// identity configuration is immutable, if there is worker with in-place update strategy
 			if !apiequality.Semantic.DeepEqual(oldConfig.Identity, newConfig.Identity) {
