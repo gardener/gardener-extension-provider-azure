@@ -23,3 +23,8 @@ spec:
     targetPort: 1234
   selector: {} # select no Pods to not expose anything by accident
   type: LoadBalancer
+  {{- if .Values.nodesCIDR }}
+  # restricts the inbound NSG rule created by the cloud-controller-manager, egress (SNAT) is not affected
+  loadBalancerSourceRanges:
+  - {{ .Values.nodesCIDR }}
+  {{- end }}

@@ -606,17 +606,30 @@ var _ = Describe("ValuesProvider", func() {
 
 		It("should return correct control plane shoot chart values for zoned cluster", func() {
 			cluster = generateCluster(cidr, k8sVersion, true, nil, nil, nil)
+			cluster.Shoot.Spec.Networking.Nodes = ptr.To("10.250.0.0/16")
 			cp := generateControlPlane(controlPlaneConfig, infrastructureStatus)
 			csiNode := csiNodeEnabled
 
 			values, err := vp.GetControlPlaneShootChartValues(ctx, cp, cluster, fakeSecretsManager, checksums)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(values).To(Equal(map[string]interface{}{
-				azure.AllowEgressName:            enabledTrue,
+				azure.AllowEgressName: map[string]interface{}{
+					"enabled":   true,
+					"nodesCIDR": "10.250.0.0/16",
+				},
 				azure.CloudControllerManagerName: cloudControllerManager,
 				azure.CSINodeName:                csiNode,
 				azure.RemedyControllerName:       enabledTrue,
 			}))
+		})
+
+		It("should not restrict the allow-egress source ranges if the shoot has no nodes CIDR", func() {
+			cluster = generateCluster(cidr, k8sVersion, true, nil, nil, nil)
+			cp := generateControlPlane(controlPlaneConfig, infrastructureStatus)
+
+			values, err := vp.GetControlPlaneShootChartValues(ctx, cp, cluster, fakeSecretsManager, checksums)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(values).To(HaveKeyWithValue(azure.AllowEgressName, enabledTrue))
 		})
 
 		It("should return correct control plane chart values when configuring CSI-Driver flags", func() {

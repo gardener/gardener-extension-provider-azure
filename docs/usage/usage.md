@@ -733,6 +733,7 @@ Using the `azure-cloud-controller-manager` when a user first creates a loadbalan
 When a NAT Gateway is not used, then this Load Balancer is used as a NAT device for outbound traffic by using one of the registered FrontendIPs assigned to the k8s LB service.
 In cases where a NATGateway is not used, `provider-azure` will deploy by default a set of 2 Load Balancer services in the `kube-system`.
 These are responsible for allowing outbound traffic in all cases for UDP and TCP.
+They don't need any inbound traffic, so their `spec.loadBalancerSourceRanges` is set to the shoot's nodes CIDR. As a result, the security group rules that the cloud-controller-manager creates for them don't allow traffic from the internet.
 
 There is a way for users to disable the deployment of these additional LBs by using the `azure.provider.extensions.gardener.cloud/skip-allow-egress="true"` annotation on their shoot.
 [!WARNING]

@@ -839,13 +839,20 @@ func getControlPlaneShootChartValues(
 		csiNodeConfig["driver"] = driver
 	}
 
+	// The allow-egress Services only exist to get outbound SNAT through the load balancer. Inbound traffic to them is
+	// never needed, hence the inbound NSG rules created for them are restricted to the nodes CIDR instead of `Internet`.
+	allowEgressConfig := map[string]interface{}{
+		"enabled": deployAllowEgressChart(cluster.Shoot, infraStatus),
+	}
+	if cluster.Shoot.Spec.Networking != nil && cluster.Shoot.Spec.Networking.Nodes != nil {
+		allowEgressConfig["nodesCIDR"] = *cluster.Shoot.Spec.Networking.Nodes
+	}
+
 	values := map[string]interface{}{
 		// the allow-egress chart is enabled in all cases **except**:
 		// - when the shoot is using AVSets due to using basic loadbalancers (see https://github.com/gardener/gardener-extension-provider-azure/issues/1).
 		// - when the outbound connectivity is done via a NATGateway (currently meaning that all worker subnets have a NATGateway attached).
-		azure.AllowEgressName: map[string]interface{}{
-			"enabled": deployAllowEgressChart(cluster.Shoot, infraStatus),
-		},
+		azure.AllowEgressName: allowEgressConfig,
 		azure.CloudControllerManagerName: map[string]interface{}{
 			"enabled":              true,
 			"vpaEnabled":           gardencorev1beta1helper.ShootWantsVerticalPodAutoscaler(cluster.Shoot),
