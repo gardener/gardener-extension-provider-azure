@@ -110,13 +110,17 @@ func IsShootSubnetName(technicalName string, name *string) bool {
 }
 
 // ShootResourceGroupName returns the expected name of the resource group.
-func ShootResourceGroupName(infra *extensionsv1alpha1.Infrastructure, cfg *api.InfrastructureConfig, status *api.InfrastructureStatus) string {
+func ShootResourceGroupName(technicalID string, infra *extensionsv1alpha1.Infrastructure, cfg *api.InfrastructureConfig, status *api.InfrastructureStatus) string {
 	if cfg.ResourceGroup != nil {
 		return cfg.ResourceGroup.Name
 	}
 
 	if status != nil && len(status.ResourceGroup.Name) > 0 {
 		return status.ResourceGroup.Name
+	}
+
+	if technicalID != "" {
+		return technicalID
 	}
 
 	return infra.Namespace
