@@ -54,7 +54,7 @@ import (
 
 const (
 	CommunityGalleryImageID = "/CommunityGalleries/gardenlinux-13e998fe-534d-4b0a-8a27-f16a73aef620/Images/gardenlinux/Versions/1443.10.0"
-	machineType             = "Standard_B1s"
+	machineType             = "Standard_D2_v5"
 	VNetCIDR                = "10.250.0.0/16"
 	workersSubnetCIDR       = "10.250.0.0/16"
 	userData                = "#!/bin/bash\n\nsystemctl start ssh"
@@ -613,7 +613,7 @@ func createCloudProfile() *gardencorev1beta1.CloudProfile {
 				{Name: *region},
 			},
 			MachineTypes: []gardencorev1beta1.MachineType{{
-				CPU:          resource.MustParse("1"),
+				CPU:          resource.MustParse("2"),
 				Name:         machineType,
 				Architecture: ptr.To("amd64"),
 			}},
