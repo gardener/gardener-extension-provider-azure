@@ -109,50 +109,6 @@ func IsShootSubnetName(technicalName string, name *string) bool {
 	return err == nil && zone > 0 && strconv.FormatInt(zone, 10) == zoneName
 }
 
-// DeleteNodeSubnetIfExists will delete the nodes subnet(s) if exists.
-func DeleteNodeSubnetIfExists(ctx context.Context, factory azureclient.Factory, infra *extensionsv1alpha1.Infrastructure, infraConfig *api.InfrastructureConfig) error {
-	if infraConfig.Networks.VNet.ResourceGroup == nil || infraConfig.Networks.VNet.Name == nil {
-		return nil
-	}
-
-	subnetClient, err := factory.Subnet()
-	if err != nil {
-		return err
-	}
-
-	subnets, err := subnetClient.List(ctx, *infraConfig.Networks.VNet.ResourceGroup, *infraConfig.Networks.VNet.Name)
-	if err != nil {
-		return err
-	}
-
-	for _, subnet := range subnets {
-		if subnet == nil || !IsShootSubnetName(infra.Namespace, subnet.Name) {
-			continue
-		}
-
-		if err := subnetClient.Delete(ctx, *infraConfig.Networks.VNet.ResourceGroup, *infraConfig.Networks.VNet.Name, *subnet.Name); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// DeleteShootResourceGroupIfExists will delete the shoot's resource group if it exists.
-func DeleteShootResourceGroupIfExists(ctx context.Context, factory azureclient.Factory, infra *extensionsv1alpha1.Infrastructure, cfg *api.InfrastructureConfig, status *api.InfrastructureStatus) error {
-	// skip if using user resource group.
-	if cfg.ResourceGroup != nil {
-		return nil
-	}
-
-	groupClient, err := factory.Group()
-	if err != nil {
-		return err
-	}
-
-	return groupClient.Delete(ctx, ShootResourceGroupName(infra, cfg, status))
-}
-
 // ShootResourceGroupName returns the expected name of the resource group.
 func ShootResourceGroupName(infra *extensionsv1alpha1.Infrastructure, cfg *api.InfrastructureConfig, status *api.InfrastructureStatus) string {
 	if cfg.ResourceGroup != nil {

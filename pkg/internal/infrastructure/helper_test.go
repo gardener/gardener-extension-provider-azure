@@ -6,9 +6,7 @@ package infrastructure_test
 
 import (
 	"context"
-	"fmt"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources/v4"
 	extensionsv1alpha1 "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
 	. "github.com/onsi/ginkgo/v2"
@@ -131,92 +129,6 @@ var _ = Describe("InfrastructureHelper", func() {
 
 			Expect(err).NotTo(HaveOccurred())
 			Expect(resourceGroupAvailable).To(BeFalse())
-		})
-	})
-
-	Describe("#DeleteNodeSubnetIfExists", func() {
-		var (
-			azureSubnetClient *mockazureclient.MockSubnet
-			baseSubnetName    string
-			subnetList        []*armnetwork.Subnet
-			vnetName          string
-			vnetResourceGroup string
-		)
-
-		BeforeEach(func() {
-			azureSubnetClient = mockazureclient.NewMockSubnet(ctrl)
-			baseSubnetName = fmt.Sprintf("%s-nodes", clusterName)
-			subnetList = []*armnetwork.Subnet{}
-			vnetName = "test-vnet"
-			vnetResourceGroup = "test-vnet-rg"
-
-			infraConfig.Networks = api.NetworkConfig{
-				VNet: api.VNet{
-					Name:          &vnetName,
-					ResourceGroup: &vnetResourceGroup,
-				},
-			}
-		})
-
-		It("should abort as infra is not using a foreign a virtual network", func() {
-			infraConfig.Networks.VNet = api.VNet{}
-
-			err := DeleteNodeSubnetIfExists(ctx, azureClientFactory, infra, infraConfig)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should delete exact name matching subnet in foreign virtual network", func() {
-			subnetList = append(subnetList, &armnetwork.Subnet{Name: &baseSubnetName})
-
-			azureClientFactory.EXPECT().Subnet().Return(azureSubnetClient, nil)
-			azureSubnetClient.EXPECT().List(ctx, vnetResourceGroup, vnetName).Return(subnetList, nil)
-			azureSubnetClient.EXPECT().Delete(ctx, vnetResourceGroup, vnetName, baseSubnetName)
-
-			err := DeleteNodeSubnetIfExists(ctx, azureClientFactory, infra, infraConfig)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should delete name matching subnet in foreign virtual network", func() {
-			subnetName := fmt.Sprintf("%s-z2", baseSubnetName)
-			subnetList = append(subnetList, &armnetwork.Subnet{Name: &subnetName})
-
-			azureClientFactory.EXPECT().Subnet().Return(azureSubnetClient, nil)
-			azureSubnetClient.EXPECT().List(ctx, vnetResourceGroup, vnetName).Return(subnetList, nil)
-			azureSubnetClient.EXPECT().Delete(ctx, vnetResourceGroup, vnetName, subnetName)
-
-			err := DeleteNodeSubnetIfExists(ctx, azureClientFactory, infra, infraConfig)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should delete no subnet in foreign virtual network as none is name matching", func() {
-			subnetName := "test-abc"
-			subnetList = append(subnetList, &armnetwork.Subnet{Name: &subnetName})
-
-			azureClientFactory.EXPECT().Subnet().Return(azureSubnetClient, nil)
-			azureSubnetClient.EXPECT().List(ctx, vnetResourceGroup, vnetName).Return(subnetList, nil)
-
-			err := DeleteNodeSubnetIfExists(ctx, azureClientFactory, infra, infraConfig)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should preserve sibling subnets when the shoot name is a prefix", func() {
-			subnetList = []*armnetwork.Subnet{
-				{Name: &baseSubnetName},
-				{Name: ptr.To(baseSubnetName + "-z2")},
-				{Name: ptr.To(clusterName + "b-nodes")},
-				{Name: ptr.To(clusterName + "-other-nodes")},
-				{Name: ptr.To(baseSubnetName + "-nodes")},
-				{Name: ptr.To(baseSubnetName + "-z1-nodes")},
-				{Name: ptr.To(baseSubnetName + "-z01")},
-				{},
-				nil,
-			}
-			azureClientFactory.EXPECT().Subnet().Return(azureSubnetClient, nil)
-			azureSubnetClient.EXPECT().List(ctx, vnetResourceGroup, vnetName).Return(subnetList, nil)
-			azureSubnetClient.EXPECT().Delete(ctx, vnetResourceGroup, vnetName, baseSubnetName)
-			azureSubnetClient.EXPECT().Delete(ctx, vnetResourceGroup, vnetName, baseSubnetName+"-z2")
-
-			Expect(DeleteNodeSubnetIfExists(ctx, azureClientFactory, infra, infraConfig)).To(Succeed())
 		})
 	})
 })
