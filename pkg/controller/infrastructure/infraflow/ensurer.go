@@ -247,7 +247,10 @@ func (fctx *FlowContext) ensureSecurityGroup(ctx context.Context) (*armnetwork.S
 
 // EnsurePublicIps reconciles the public IPs for the shoot.
 func (fctx *FlowContext) EnsurePublicIps(ctx context.Context) error {
-	return errors.Join(fctx.ensurePublicIps(ctx), fctx.ensureUserPublicIps(ctx))
+	if err := fctx.ensureUserPublicIps(ctx); err != nil {
+		return err
+	}
+	return fctx.ensurePublicIps(ctx)
 }
 
 func (fctx *FlowContext) ensureUserPublicIps(ctx context.Context) error {
@@ -257,7 +260,7 @@ func (fctx *FlowContext) ensureUserPublicIps(ctx context.Context) error {
 	}
 
 	for _, ipFromConfig := range fctx.adapter.IpConfigs() {
-		if !ipFromConfig.Managed {
+		if ipFromConfig.Managed {
 			continue
 		}
 		err = errors.Join(err, fctx.ensureUserPublicIp(ctx, c, ipFromConfig))
@@ -271,6 +274,18 @@ func (fctx *FlowContext) ensureUserPublicIp(ctx context.Context, c client.Public
 		return err
 	} else if userIP == nil {
 		return fmt.Errorf("failed to locate user public IP: %s, %s", ipCfg.ResourceGroup, ipCfg.Name)
+	}
+
+	actualSKU := ""
+	if userIP.SKU != nil {
+		actualSKU = string(ptr.Deref(userIP.SKU.Name, ""))
+	}
+	requiredSKU := ptr.Deref(ipCfg.SKU, string(armnetwork.PublicIPAddressSKUNameStandard))
+	if actualSKU != requiredSKU {
+		return fmt.Errorf("user public IP %s/%s has SKU %q, but the NAT Gateway requires %q", ipCfg.ResourceGroup, ipCfg.Name, actualSKU, requiredSKU)
+	}
+	if userIP.ID == nil || *userIP.ID == "" {
+		return fmt.Errorf("user public IP %s/%s has no resource ID", ipCfg.ResourceGroup, ipCfg.Name)
 	}
 
 	fctx.whiteboard.GetChild(ChildKeyIDs).GetChild(ipCfg.ResourceGroup).GetChild(KindPublicIP.String()).Set(ipCfg.Name, *userIP.ID)
