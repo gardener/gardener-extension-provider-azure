@@ -98,7 +98,7 @@ func NewBaseOpts(bastion *extensionsv1alpha1.Bastion, cluster *controller.Cluste
 		Name:      v1beta1constants.SecretNameCloudProvider,
 	}
 
-	nsgName := NSGName(clusterName)
+	nsgName := NSGName(cluster.Shoot.Status.TechnicalID)
 	var nsgResourceGroup string
 	if sg, ferr := helper.FindSecurityGroupByPurpose(infrastructureStatus.SecurityGroups, azure.PurposeNodes); ferr == nil && sg != nil {
 		nsgName = sg.Name
