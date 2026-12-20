@@ -198,7 +198,7 @@ images:
 - name: csi-driver-disk
   sourceRepository: github.com/kubernetes-sigs/azuredisk-csi-driver
   repository: mcr.microsoft.com/oss/v2/kubernetes-csi/azuredisk-csi
-  tag: v1.36.3
+  tag: v1.36.4
   labels:
   - name: gardener.cloud/cve-categorisation
     value:
