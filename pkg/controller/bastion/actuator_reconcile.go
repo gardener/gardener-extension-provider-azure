@@ -136,16 +136,16 @@ func getInfrastructureStatus(ctx context.Context, a *actuator, cluster *extensio
 		err                  error
 	)
 
-	worker := &extensionsv1alpha1.Worker{}
-	if err = a.client.Get(ctx, client.ObjectKey{Namespace: cluster.ObjectMeta.Name, Name: cluster.Shoot.Name}, worker); err != nil {
+	infrastructure := &extensionsv1alpha1.Infrastructure{}
+	if err = a.client.Get(ctx, client.ObjectKey{Namespace: cluster.ObjectMeta.Name, Name: cluster.Shoot.Name}, infrastructure); err != nil {
 		return nil, err
 	}
 
-	if worker.Spec.InfrastructureProviderStatus == nil {
-		return nil, errors.New("infrastructure provider status must be not empty for worker")
+	if infrastructure.Status.ProviderStatus == nil {
+		return nil, errors.New("infrastructure provider status must be not empty")
 	}
 
-	if infrastructureStatus, err = helper.InfrastructureStatusFromRaw(worker.Spec.InfrastructureProviderStatus); err != nil {
+	if infrastructureStatus, err = helper.InfrastructureStatusFromRaw(infrastructure.Status.ProviderStatus); err != nil {
 		return nil, err
 	}
 
