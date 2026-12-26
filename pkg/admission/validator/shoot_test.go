@@ -661,6 +661,58 @@ var _ = Describe("Shoot validator", func() {
 			})
 		})
 
+		Context("Shoot update", func() {
+			DescribeTable("NAT Gateway SKU recreation confirmation",
+				func(oldConfirmation, newConfirmation *string, allowed bool) {
+					infraConfig := &apisazurev1alpha1.InfrastructureConfig{
+						TypeMeta: metav1.TypeMeta{
+							APIVersion: apisazurev1alpha1.SchemeGroupVersion.String(),
+							Kind:       "InfrastructureConfig",
+						},
+						Zoned: true,
+						Networks: apisazurev1alpha1.NetworkConfig{
+							Workers: ptr.To("10.250.0.0/16"),
+							NatGateway: &apisazurev1alpha1.NatGatewayConfig{
+								Enabled: true,
+								SKU:     ptr.To("Standard"),
+							},
+						},
+					}
+					shoot.Spec.Provider.InfrastructureConfig.Raw = encode(infraConfig)
+					if oldConfirmation != nil {
+						shoot.Annotations = map[string]string{
+							azure.ShootConfirmNatGatewaySKURecreationAnnotation: *oldConfirmation,
+						}
+					}
+					oldShoot := shoot.DeepCopy()
+
+					infraConfig.Networks.NatGateway.SKU = ptr.To("StandardV2")
+					shoot.Spec.Provider.InfrastructureConfig.Raw = encode(infraConfig)
+					shoot.Annotations = nil
+					if newConfirmation != nil {
+						shoot.Annotations = map[string]string{
+							azure.ShootConfirmNatGatewaySKURecreationAnnotation: *newConfirmation,
+						}
+					}
+
+					err := shootValidator.Validate(ctx, shoot, oldShoot)
+					if allowed {
+						Expect(err).NotTo(HaveOccurred())
+					} else {
+						Expect(err).To(ConsistOf(PointTo(MatchFields(IgnoreExtras, Fields{
+							"Type":   Equal(field.ErrorTypeInvalid),
+							"Field":  Equal("spec.provider.infrastructureConfig.networks.natGateway.sku"),
+							"Detail": ContainSubstring(azure.ShootConfirmNatGatewaySKURecreationAnnotation),
+						}))))
+					}
+				},
+				Entry("allows adding confirmation with the SKU change", nil, ptr.To("true"), true),
+				Entry("rejects removing confirmation with the SKU change", ptr.To("true"), nil, false),
+				Entry("rejects revoking confirmation with the SKU change", ptr.To("true"), ptr.To("false"), false),
+				Entry("allows retaining confirmation with the SKU change", ptr.To("true"), ptr.To("true"), true),
+			)
+		})
+
 		Context("Workerless Shoot", func() {
 			BeforeEach(func() {
 				shoot.Spec.Provider.Workers = nil
