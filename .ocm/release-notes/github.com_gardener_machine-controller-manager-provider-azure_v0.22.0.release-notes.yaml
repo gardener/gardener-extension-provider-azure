@@ -1,0 +1,58 @@
+ocm:
+  component_name: github.com/gardener/machine-controller-manager-provider-azure
+  component_version: v0.22.0
+release_notes:
+- audience: operator
+  author:
+    hostname: github.com
+    type: githubUser
+    username: elankath
+  category: improvement
+  contents: Provider Spec Validation now rejects non-printable characters in string
+    fields passed to Azure ARM APIs.
+  mimetype: text/markdown
+  reference: '[#258](https://github.com/gardener/machine-controller-manager-provider-azure/pull/258)'
+  type: standard
+- audience: operator
+  author:
+    hostname: github.com
+    type: githubUser
+    username: vpnachev
+  category: bugfix
+  contents: 'Fix multi-arch container image build to compile the binary for the configured
+    `TARGETARCH` instead of always for `amd64`, i.e. the `arm64` image now contains
+    `arm64` binary instead of `amd64`. '
+  mimetype: text/markdown
+  reference: '[#241](https://github.com/gardener/machine-controller-manager-provider-azure/pull/241)'
+  type: standard
+- audience: operator
+  author:
+    hostname: github.com
+    type: githubUser
+    username: elankath
+  category: improvement
+  contents: 'Resource Graph KQL query construction more robust: interpolated values
+    escaped and ambiguous tag keys produce explicit error'
+  mimetype: text/markdown
+  reference: '[#257](https://github.com/gardener/machine-controller-manager-provider-azure/pull/257)'
+  type: standard
+- audience: user
+  author:
+    hostname: github.com
+    type: githubUser
+    username: aaronfern
+  category: improvement
+  contents: Update dockerfile base image to debian13
+  mimetype: text/markdown
+  reference: '[#263](https://github.com/gardener/machine-controller-manager-provider-azure/pull/263)'
+  type: standard
+- audience: developer
+  author:
+    hostname: github.com
+    type: githubUser
+    username: aaronfern
+  category: improvement
+  contents: Remove unused `.ci/pipeline_integration_test` file
+  mimetype: text/markdown
+  reference: '[#242](https://github.com/gardener/machine-controller-manager-provider-azure/pull/242)'
+  type: standard
