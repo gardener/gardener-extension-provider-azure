@@ -59,7 +59,7 @@ func NewInfrastructureAdapter(
 
 // TechnicalName the cluster's "base" name. Used as a name or as a prefix by other resources.
 func (ia *InfrastructureAdapter) TechnicalName() string {
-	return infrastructure.ShootResourceGroupName(ia.infra, ia.config, ia.status)
+	return infrastructure.ShootResourceGroupName(ia.cluster.Shoot.Status.TechnicalID, ia.infra, ia.config, ia.status)
 }
 
 // ResourceGroupConfig contains the configuration for a resource group.
