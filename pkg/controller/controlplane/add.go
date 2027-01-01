@@ -6,7 +6,9 @@ package controlplane
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
+	"time"
 
 	extensionscontroller "github.com/gardener/gardener/extensions/pkg/controller"
 	"github.com/gardener/gardener/extensions/pkg/controller/controlplane"
@@ -50,8 +52,18 @@ func AddToManagerWithOptions(ctx context.Context, mgr manager.Manager, opts AddO
 	if err != nil {
 		return err
 	}
+
+	if err := mgr.Add(&remedyResourceSweeper{
+		log:       mgr.GetLogger().WithName("remedy-resource-sweeper"),
+		client:    mgr.GetClient(),
+		apiReader: mgr.GetAPIReader(),
+		interval:  10 * time.Minute,
+	}); err != nil {
+		return fmt.Errorf("failed adding remedy-controller resource sweeper: %w", err)
+	}
+
 	return controlplane.Add(mgr, controlplane.AddArgs{
-		Actuator:          NewActuator(mgr, genericActuator, GracefulDeletionTimeout, GracefulDeletionWaitInterval),
+		Actuator:          NewActuator(mgr, genericActuator),
 		ControllerOptions: opts.Controller,
 		Predicates:        controlplane.DefaultPredicates(ctx, mgr, opts.IgnoreOperationAnnotation),
 		Type:              azure.Type,

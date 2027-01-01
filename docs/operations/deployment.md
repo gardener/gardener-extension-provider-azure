@@ -2,6 +2,19 @@
 
 **Disclaimer:** This document is NOT a step by step installation guide for the Azure provider extension and only contains some configuration specifics regarding the installation of different components via the helm charts residing in the Azure provider extension [repository](https://github.com/gardener/gardener-extension-provider-azure).
 
+## Retirement of the remedy-controller
+
+The Azure provider extension no longer deploys the [remedy-controller](https://github.com/gardener/remedy-controller). The `DisableRemedyController` feature gate is deprecated and ignored; remove it from the extension configuration.
+
+No operator action is required. The extension removes the leftovers of the remedy-controller automatically:
+
+- During the ControlPlane reconciliation, it deletes the remedy-controller Deployment, the `PublicIPAddress` and `VirtualMachine` resources in the shoot namespace, and the remedy-controller shoot access secret. Once the shoot's API server is available, it also removes the remedy-controller finalizers from the shoot's Services and Nodes and the legacy RBAC. Hibernated shoots are cleaned up when they wake up. When done, it annotates the ControlPlane with `azure.provider.extensions.gardener.cloud/remedy-cleanup-done=true`.
+- A background task removes the `PublicIPAddress` and `VirtualMachine` resources in all namespaces of the seed, including those of shoots that are no longer reconciled (e.g., failed shoots).
+
+The `PublicIPAddress` and `VirtualMachine` CRDs are removed in a later release, once their resources have been cleaned up.
+
+For shoots that are no longer reconciled but still have remedy-controller finalizers on their Services or Nodes, operators can optionally use [`hack/remedy-finalizer-cleanup.sh`](../../hack/remedy-finalizer-cleanup.sh). It lists the affected objects by default and removes only the remedy-controller finalizers with `--apply`.
+
 ## gardener-extension-admission-azure
 
 ### Authentication against the Garden cluster

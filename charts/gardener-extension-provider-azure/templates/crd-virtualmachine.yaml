@@ -1,3 +1,4 @@
+# TODO(kon-angelo): Remove this legacy CRD in v1.68.0. The remedy-controller resource sweeper in v1.67.0 removes all of its resources.
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
