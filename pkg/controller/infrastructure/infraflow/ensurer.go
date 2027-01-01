@@ -472,7 +472,8 @@ func (fctx *FlowContext) ensureNatGateways(ctx context.Context) error {
 				joinError = errors.Join(joinError, err)
 				continue
 			}
-			ipObj, err := ipClient.Get(ctx, fctx.adapter.ResourceGroupName(), resourceId.Name, nil)
+			// user-provided public IPs may live in a different resource group than the shoot's.
+			ipObj, err := ipClient.Get(ctx, resourceId.ResourceGroupName, resourceId.Name, nil)
 			if err != nil {
 				joinError = errors.Join(joinError, err)
 				continue
